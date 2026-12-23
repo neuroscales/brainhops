@@ -21,6 +21,7 @@ __all__ = [
     "neuroglancer",
     "niftyreg",
     "sniff",
+    "tirl",
     "trakem2",
 ]
 
@@ -39,6 +40,7 @@ from . import (
     mrtrix,
     neuroglancer,
     niftyreg,
+    tirl,
     trakem2,
 )
 from .base import (
