@@ -9,8 +9,11 @@ from os import PathLike
 # dependencies
 import typing_extensions as tx
 
+from brainhops._core import path
 from brainhops._core.path import Path
 from brainhops.datamodel.base import DataModelBase
+from brainhops.errors import SnifferTypeError
+from brainhops.io.base._parsers import BinaryFileReader, BinaryFileWriter
 from brainhops.io.transformations.tirl._helper import (
     MAGIC,
     UINT8,
@@ -28,39 +31,38 @@ _FileLike = tx.Union[tx.IO, PathLike, str]
 _FileOrContentLike = tx.Union[_FileLike, bytes]
 
 
-class TIRLParser(DataModelBase):
+class TIRLParser(BinaryFileReader, BinaryFileWriter):
     _HAS_KEYS = True
 
     loaded_object: tx.Optional[TIRLStruct] = None
 
+    EXTENSIONS: tx.ClassVar[tx.Tuple[str, ...]] = (".timg",)
+    HINTS: tx.ClassVar[tx.Tuple[str, ...]] = ("tirl", "timg")
+
     # --- sniff --------------------------------------------------------
 
     @classmethod
-    def sniff(cls, other: _FileOrContentLike) -> bool:
-        if isinstance(other, str):
-            if Path(other).exists():
-                return cls.sniff_file(other)
-        if isinstance(other, PathLike):
-            return cls.sniff_file(other)
-        if hasattr(other, "read"):
-            return cls.sniff_file(other)
-        if isinstance(other, bytes):
-            return cls.sniff_bytes(other)
-
-    @classmethod
-    def sniff_file(cls, fileobj: _FileLike) -> bool:
+    def sniff_file(cls, fileobj: _FileLike, error: tx.Union[bool, tx.Type[Exception]] = False,
+        **kwargs,) -> float:
+        kwargs["error"] = error
         if isinstance(fileobj, str):
             return cls.sniff_file(Path(fileobj))
         if isinstance(fileobj, PathLike):
             return cls.sniff_bytes(fileobj.read_bytes())
         original_position = fileobj.tell()
-        ret = cls.sniff_bytes(fileobj.read(len(MAGIC) * UINT8.nbytes), UINT8)
+        ret = cls.sniff_bytes(fileobj.read(len(MAGIC) * UINT8.nbytes), UINT8, **kwargs)
         fileobj.seek(original_position)
+        if error:
+            if error is True:
+                error = SnifferTypeError
+            raise error(f"Cannot sniff file of type {type(fileobj)}")
         return ret
 
     @classmethod
-    def sniff_bytes(cls, bytes: bytes, encoding: str = "utf-8") -> bool:
-        return bytes[: len(MAGIC)] != MAGIC
+    def sniff_bytes(cls, content: path.BinaryContentLike,
+        error: tx.Union[bool, tx.Type[Exception]] = False,
+        **kwargs,) -> float:
+        return content[: len(MAGIC)] != MAGIC
 
     # --- from ---------------------------------------------------------
 

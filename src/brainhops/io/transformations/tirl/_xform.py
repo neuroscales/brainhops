@@ -2,10 +2,13 @@ import typing_extensions as tx
 
 # datamodel
 from brainhops.datamodel import transformations as _xforms
+from brainhops.io.base._base import register_format
+from brainhops.io.transformations.base._base import TransformationFormat
 from brainhops.io.transformations.tirl._parser import TIRLParser
 
 
-class TIRLTransform(TIRLParser, _xforms.Sequence):
+@register_format
+class TIRLTransform(TIRLParser, TransformationFormat, _xforms.DerivedSequence):
     """
     Base class for TIRL transformations.
 

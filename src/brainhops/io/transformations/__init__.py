@@ -22,6 +22,7 @@ __all__ = [
     "niftyreg",
     "sniff",
     "trakem2",
+    "tirl"
 ]
 
 from brainhops._core.dependencies import has_abczarr_driver
@@ -39,6 +40,7 @@ from . import (
     mrtrix,
     neuroglancer,
     niftyreg,
+    tirl,
     trakem2,
 )
 from .base import (

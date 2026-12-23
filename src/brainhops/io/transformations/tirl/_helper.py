@@ -15,7 +15,7 @@ import numpy.lib.format as nplib
 import typing_extensions as tx
 
 # internals
-from brainhops._core.backends import get_array_backend
+from brainhops._core.backends import array_backend
 from brainhops._core.typing import ArrayProtocol
 from brainhops.io.transformations.tirl._transformations import TIRLStruct
 
@@ -158,7 +158,7 @@ def load_array(f: _IO) -> ArrayProtocol:
         raise ValueError(f"Invalid ndarray header version: {version}")
     order = "F" if fortran_order else "C"
     try:
-        return get_array_backend().array(
+        return array_backend().array(
             np.memmap(
                 f.name,
                 dtype=dtype,
@@ -170,7 +170,7 @@ def load_array(f: _IO) -> ArrayProtocol:
         )
     except PermissionError:
         warn("Data object is read-only.", stacklevel=1)
-        return get_array_backend().array(
+        return array_backend().array(
             np.memmap(
                 f.name,
                 dtype=dtype,
@@ -197,7 +197,7 @@ def load_memmap(f: _IO, mode: str = "r+") -> ArrayProtocol:
     shape, dtype, order = json.loads(js_descr)
     order = "C" if order else "F"
     try:
-        return get_array_backend().array(
+        return array_backend().array(
             np.memmap(
                 f.name,
                 dtype=np.dtype(dtype),
@@ -209,7 +209,7 @@ def load_memmap(f: _IO, mode: str = "r+") -> ArrayProtocol:
         )
     except PermissionError:
         warn("Data array is read-only.", stacklevel=1)
-        return get_array_backend().array(
+        return array_backend().array(
             np.memmap(
                 f.name,
                 dtype=np.dtype(dtype),
