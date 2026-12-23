@@ -21,8 +21,8 @@ __all__ = [
     "neuroglancer",
     "niftyreg",
     "sniff",
+    "tirl",
     "trakem2",
-    "tirl"
 ]
 
 from brainhops._core.dependencies import has_abczarr_driver
