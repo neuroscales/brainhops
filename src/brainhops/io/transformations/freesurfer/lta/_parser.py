@@ -1,258 +1,139 @@
-# stdlib
 import re
 from enum import Enum
 from warnings import warn
 
-# dependencies
 import typing_extensions as tx
-from bagof.magic import Magic
+from bagof.magic import fields
 
-# externals
-from brainhops._core.path import Path, PathLike
-
-# core
+from brainhops._core.magic import SharedOptions
 from brainhops._core.peek import peekable_lines
+from brainhops.datamodel.metadata._internal_api import takes_error_policy
+from brainhops.io.base.parsers import (
+    Confidence,
+    SnifferContentError,
+    TextFileReader,
+    TextFileWriter,
+)
 
-# typing
-_FileLike = tx.Union[tx.IO, PathLike, str]
-_FileOrContentLike = tx.Union[_FileLike, bytes, tx.Iterable[str]]
+# Once comments are stripped, the first line of an LTA file gives the
+# integer transformation type.
+_FIRST_LINE = re.compile(r"^type\s*=\s*\d+$")
 
 
 # ----------------------------------------------------------------------
-#   Parser classes with public methods inherited by LTAStruct
+#   Parser classes with public methods inherited by LtaRaw
 # ----------------------------------------------------------------------
 
 
-class LTAParser(Magic):
+class LtaReaderWriter(SharedOptions, TextFileReader, TextFileWriter):
+    """Mixin that lets a class be sniffed, read and written as LTA.
+
+    `LtaRaw` and its blocks inherit their `sniff*`, `from_*` and `to_*`
+    methods from this class, which follows the contract of
+    [`TextFileReader`][] and [`TextFileWriter`][]. These bases provide the
+    public entry points, such as `load` and `save`, and this class implements
+    the format-specific steps: `sniff_line`, `from_lines` and `to_lines`.
+
+    A record is read field by field, in declaration order. A field whose type
+    is itself an `LtaReaderWriter` reads its own block of lines. Any other
+    field reads one line of the form `key = values`, or a line of bare values
+    in a block without keys. Comments and blank lines are skipped.
+    """
+
     _HAS_KEYS = True
 
     # --- sniff --------------------------------------------------------
 
     @classmethod
-    def sniff(cls, other: _FileOrContentLike) -> bool:
-        if isinstance(other, str):
-            if Path(other).exists():
-                return cls.sniff_file(other)
-            return cls.sniff_text(other)
-        if isinstance(other, PathLike):
-            return cls.sniff_file(other)
-        if hasattr(other, "read"):
-            return cls.sniff_file(other)
-        if isinstance(other, bytes):
-            return cls.sniff_bytes(other)
-        # otherwise: assume it is an iterable of strings
-        return cls.sniff_lines(other)
+    def sniff_line(
+        cls,
+        line: str,
+        error: tx.Union[bool, tx.Type[Exception]] = False,
+        **kwargs,
+    ) -> float:
+        """Score the likelihood that a line is the first line of an LTA file.
 
-    @classmethod
-    def sniff_file(cls, fileobj: _FileLike) -> bool:
-        if isinstance(fileobj, str):
-            return cls.sniff_file(Path(fileobj))
-        if isinstance(fileobj, PathLike):
-            return cls.sniff_text(fileobj.read_text())
-        # otherwise: assume it is a file-like object open in text mode
-        # TODO: ensure cursor is not moved by this operation
-        return cls.sniff_text(fileobj.read())
+        Once comments are stripped, the first line of an LTA file reads
+        `type = <int>`.
 
-    @classmethod
-    def sniff_bytes(cls, bytes: bytes, encoding: str = "utf-8") -> bool:
-        return cls.sniff_text(bytes.decode(encoding))
+        Parameters
+        ----------
+        line : str
+            The first line that is neither blank nor a comment.
+        error : bool or type of Exception, optional
+            If not `False`, raise an error when the line is not the first line
+            of an LTA file.
 
-    @classmethod
-    def sniff_text(cls, text: str) -> bool:
-        first_line = next(peekable_lines(text.splitlines()))
-        if first_line:
-            return cls.sniff_line(first_line)
-        return False
-
-    @classmethod
-    def sniff_line(cls, line: str) -> bool:
-        if re.match(r"^type\s*=\s*\d+$", line.strip()):
-            return True
-        return False
+        Returns
+        -------
+        float
+            A confidence between 0 and 1.
+        """
+        if line and _FIRST_LINE.match(line.split("#", 1)[0].strip()):
+            return Confidence.LIKELY
+        if error:
+            if error is True:
+                error = SnifferContentError
+            raise error(
+                f'Not an LTA file: expected "type = <int>", got {line!r}'
+            )
+        return Confidence.NO
 
     # --- from ---------------------------------------------------------
 
     @classmethod
-    def from_(cls, other: _FileOrContentLike) -> tx.Self:
-        """
-        Build an object from a file (path, file-like object or iterable
-        of lines).
-
-        Parameters
-        ----------
-        other : str | PathLike | IO | Iterable[str]
-            Input file, or its content.
-
-        Returns
-        -------
-        obj
-            The parsed object.
-        """
-        if isinstance(other, str):
-            if Path(other).exists():
-                return cls.from_file(Path(other))
-            else:
-                return cls.from_text(other)
-        if isinstance(other, PathLike) or hasattr(other, "read"):
-            return cls.from_file(other)
-        if isinstance(other, bytes):
-            return cls.from_bytes(other)
-        return cls.from_lines(other)
-
-    @classmethod
-    def from_file(cls, fileobj: _FileLike) -> tx.Self:
-        """
-        Build an object from a file (path or file-like object).
-
-        Parameters
-        ----------
-        fileobj : str | PathLike | IO
-            Input file.
-
-        Returns
-        -------
-        obj
-            The parsed object.
-        """
-        if isinstance(fileobj, str):
-            return cls.from_file(Path(fileobj))
-        if isinstance(fileobj, PathLike):
-            return cls.from_text(fileobj.read_text())
-        # otherwise: assume it is a file-like object open in text mode
-        # TODO: how do I know if it is a text or bytes IO?
-        return cls.from_lines(fileobj)
-
-    @classmethod
-    def from_text(cls, text: str) -> tx.Self:
-        """
-        Build an object from a string in LTA format.
-
-        Parameters
-        ----------
-        text : str
-            The content of an LTA file.
-
-        Returns
-        -------
-        obj
-            The parsed object.
-        """
-        return cls.from_lines(text.splitlines())
-
-    @classmethod
-    def from_bytes(cls, bytes: bytes, encoding: str = "utf-8") -> tx.Self:
-        """
-        Build an object from bytes in LTA format.
-
-        Parameters
-        ----------
-        bytes : bytes
-            The byte content of an LTA file.
-        encoding : str
-            The encoding to use for decoding the input bytes.
-
-        Returns
-        -------
-        obj
-            The parsed object.
-        """
-        return cls.from_text(bytes.decode(encoding))
-
-    @classmethod
-    def from_lines(cls, lines: tx.Iterable[str]) -> tx.Self:
-        """
-        Build an object from an iterable over lines on an LTA files.
-
-        Parameters
-        ----------
-        lines : Iterable[str]
-            Iterable content of an LTA file.
-
-        Returns
-        -------
-        obj
-            The parsed object.
-        """
+    def from_lines(cls, lines: tx.Iterable[str], **kwargs) -> tx.Self:
+        """Build an object from an iterable of LTA lines."""
+        if kwargs:
+            raise TypeError(
+                f"{cls.__name__}.from_lines() takes no options, but was "
+                f"given {', '.join(sorted(kwargs))}."
+            )
         obj = cls()
         if not isinstance(lines, peekable_lines):
             lines = peekable_lines(lines)
-        for field in cls.__struct_fields__.values():
+        for field in fields(cls):
             key = field.name if cls._HAS_KEYS else None
-            parse = LTAFieldParser(key, field.type)
+            parse = LtaFieldReader(key, field.type)
             setattr(obj, field.name, parse(lines))
         return obj
 
     # --- to -----------------------------------------------------------
 
-    def to_file(self, fileobj: tx.Union[tx.IO, PathLike, str]) -> None:
-        """
-        Write the object to a file (path or file-like object).
-
-        Parameters
-        ----------
-        fileobj : str | PathLike | IO
-            Output file.
-
-        Returns
-        -------
-        None
-        """
-        if isinstance(fileobj, str):
-            return self.to_file(Path(fileobj))
-        if isinstance(fileobj, PathLike):
-            return fileobj.write_text(self.to_text())
-        # TODO: how do I know if it is a text or bytes IO?
-        fileobj.write(self.to_text())
-
-    def to_bytes(self, encoding: str = "utf-8") -> bytes:
-        """
-        Convert the object to bytes in LTA format.
-
-        Parameters
-        ----------
-        encoding : str
-            The encoding to use for the output bytes.
-
-        Returns
-        -------
-        bytes
-            The byte representation of the object in LTA format.
-        """
-        return self.to_text().encode(encoding)
-
-    def to_text(self) -> str:
-        """
-        Convert the object to a string in LTA format.
-
-        Returns
-        -------
-        str
-            The string representation of the object in LTA format.
-        """
-        return "\n".join(self.to_lines())
-
+    @takes_error_policy
     def to_lines(self, **kwargs) -> tx.Iterator[str]:
-        """
-        Convert the object to an iterable over lines of an LTA file.
+        """Yield the LTA lines of the object.
 
-        Additional keyword arguments can be passed to the underlying
-        field formatter.
-
-        Returns
-        -------
-        Iterator[str]
-            An iterable over lines of an LTA file representing the object.
+        Extra keyword arguments are passed to the writer of each field.
         """
-        for field in self.__struct_fields__.values():
+        for field in fields(type(self)):
             value = getattr(self, field.name)
             key = field.name if self._HAS_KEYS else None
-            write = LTAFieldWriter(key, **kwargs)
+            write = LtaFieldWriter(key, **kwargs)
             yield from write(value)
 
+    @takes_error_policy
+    def to_text(self, **kwargs) -> str:
+        """Return the LTA text of the object, ending with a newline."""
+        return super().to_text(**kwargs) + "\n"
 
-class VolumeInfoParser(LTAParser):
+
+class VolumeInfoReaderWriter(LtaReaderWriter):
+    """Parser of a volume-geometry block.
+
+    The block opens with a `"<NAME> volume info"` header line, followed by the
+    fields that describe the source or destination volume.
+    """
+
     @classmethod
-    def from_lines(cls, lines: tx.Iterable[str]) -> tx.Optional[tx.Self]:
+    def from_lines(
+        cls, lines: tx.Iterable[str], **kwargs
+    ) -> tx.Optional[tx.Self]:
+        """Build the block from LTA lines positioned at its start.
+
+        If the next line is not the header of this block, `None` is returned
+        and no line is consumed.
+        """
         if not isinstance(lines, peekable_lines):
             lines = peekable_lines(lines)
         line = lines.peek()
@@ -260,27 +141,34 @@ class VolumeInfoParser(LTAParser):
             return None
         if line != (f"{cls.NAME} volume info"):
             return None
-        next(lines)  # consume line
-        return super().from_lines(lines)
+        next(lines)
+        return super().from_lines(lines, **kwargs)
 
+    @takes_error_policy
     def to_lines(self, **kwargs) -> tx.Generator[str]:
+        """Yield the lines of the block, including its header."""
         yield f"{self.NAME} volume info"
-        yield from super().to_lines(fmt={float: "{:.15e}"}, **kwargs)
+        yield from super().to_lines(fmt={float: "{:.16e}"}, **kwargs)
 
 
-class MatrixParser(LTAParser):
+class MatrixReaderWriter(LtaReaderWriter):
+    """Parser of an affine matrix block.
+
+    The first line gives the element type and the numbers of rows and
+    columns, and that many rows of entries follow.
+    """
+
     @classmethod
-    def from_lines(cls, lines: tx.Iterable[str]) -> tx.Self:
+    def from_lines(cls, lines: tx.Iterable[str], **kwargs) -> tx.Self:
+        """Build the matrix block from LTA lines positioned at its start."""
         if not isinstance(lines, peekable_lines):
             lines = peekable_lines(lines)
 
-        # Read first line to check affine shape
         line = next(lines, None)
         if not line:
             warn("expected affine block, but got nothing", stacklevel=1)
             return cls()
 
-        # Parse shape
         shape = _read_values(line, (int,) * 3)
         if not shape:
             warn(
@@ -291,21 +179,26 @@ class MatrixParser(LTAParser):
         nelem, nrow, ncol = shape
         dtype = {1: float, 2: complex}.get(nelem)
 
-        # Parse affines
         matrix = []
         for _ in range(nrow):
             row = _read_values(next(lines), (dtype,) * (ncol))
             matrix.append(row)
 
-        # Return object
         return cls(matrix=tuple(matrix))
 
-    def to_lines(self) -> tx.Iterator[str]:
+    @takes_error_policy
+    def to_lines(self, **kwargs) -> tx.Iterator[str]:
+        """Yield the lines of the matrix block.
+
+        Entries are written at full double precision so that the matrix
+        survives a round trip. FreeSurfer itself writes six decimals, but it
+        reads both precisions.
+        """
         dtype = self.dtype
-        fmt = "{:+.6f} {:+.6f}   " if dtype is complex else "{:+.6f}  "
+        fmt = "{:+.16e} {:+.16e}   " if dtype is complex else "{:+.16e}  "
         yield _write_values((int(self.matrix_type), *self.shape))
         for row in self.matrix:
-            yield _write_values(row, sep=0, fmt=fmt)
+            yield _write_values(row, sep=0, fmt=fmt).rstrip()
 
 
 # ----------------------------------------------------------------------
@@ -313,31 +206,35 @@ class MatrixParser(LTAParser):
 # ----------------------------------------------------------------------
 
 
-class LTAFieldParser:
+class LtaFieldReader:
+    """Reader of a single field of an LTA record.
+
+    Calling the reader consumes as many lines as the field needs, which is
+    one line or a block of lines, and returns the parsed value.
+    """
+
     def __init__(self, key: tx.Optional[str], type: tx.Any) -> None:
-        """
-        Parameters
+        """Parameters
         ----------
         key : str or None
-            If not None, the line should be in `key = *values` format,
-            and the key should match this value.
-            If None, the line should be in `*values` format.
+            If given, the line must read `key = *values` with a matching key.
+            Otherwise the line reads `*values`.
         type : type hint
-            The type of the value to be parsed.
-            Can be a plain type, a `Tuple` or an `Optional` type hint.
-            If the type is optional, the parser will return None if the
-            line is missing or empty.
+            The type of the value, which is a plain type, a `Tuple` or an
+            `Optional`. For an `Optional` type, the reader returns `None` when
+            the line is missing or empty.
         """
         self.key = key
         self.optional, self.type = _is_optional(type)
 
     def __call__(self, lines: tx.Iterator[str]) -> tx.Any:
+        """Consume the lines of the field and return its parsed value."""
         if not isinstance(lines, peekable_lines):
             lines = peekable_lines(lines)
         types = self.type
 
-        # If field is a struct, defer
-        if isinstance(types, type) and issubclass(types, LTAParser):
+        # A field that is a block defers to the parser of that block.
+        if isinstance(types, type) and issubclass(types, LtaReaderWriter):
             value = types.from_lines(lines)
             if value is None and not self.optional:
                 raise ValueError(
@@ -345,13 +242,11 @@ class LTAFieldParser:
                 )
             return value
 
-        # Convert type hint to actual type(s) for parsing
         if tx.get_origin(types) in (tx.Tuple, tuple):
             types = tx.get_args(types)
         if isinstance(types, tuple) and len(types) == 1:
             types = types[0]
 
-        # Read line
         line = lines.peek()
         if not line:
             if self.optional:
@@ -360,17 +255,15 @@ class LTAFieldParser:
                 f'expected line for key "{self.key}", but got EOF'
             )
 
-        # Parse key = value(s)
         if self.key:
             key, value = _read_key(line, {self.key: types})
             if key != self.key:
                 if self.optional:
                     return None
                 raise ValueError(f'expected key "{self.key}", but got "{key}"')
-            next(lines)  # consume line
+            next(lines)
             return value
 
-        # Parse value(s)
         else:
             value = _read_values(line, types)
             if value is None:
@@ -379,27 +272,31 @@ class LTAFieldParser:
                 raise ValueError(
                     f'expected value(s) of type "{types}", but got: "{line}"'
                 )
-            next(lines)  # consume line
+            next(lines)
             return value
 
 
-class LTAFieldWriter:
+class LtaFieldWriter:
+    """Writer of a single field of an LTA record.
+
+    Calling the writer yields the line, or the block of lines, of a value.
+    """
+
     def __init__(self, key: tx.Optional[str], **kwargs) -> None:
-        """
-        Parameters
+        """Parameters
         ----------
         key : str or None
-            If not None, the line should be in `key = value` format,
-            and the key should match this value.
-            If None, the line should be in `*values` format.
+            If given, the line reads `key = value`. Otherwise the line reads
+            `*values`.
         """
         self.key = key
         self.kwargs = kwargs
 
     def __call__(self, value: tx.Any, **kwargs) -> tx.Iterator[str]:
+        """Yield the lines of `value`."""
         if value is None:
             return
-        if isinstance(value, LTAParser):
+        if isinstance(value, LtaReaderWriter):
             yield from value.to_lines(**kwargs)
         elif self.key:
             kwargs = {**self.kwargs, **kwargs}
@@ -413,7 +310,6 @@ class LTAFieldWriter:
 #   Low level parsers and writers
 # ----------------------------------------------------------------------
 
-# Regex patterns for different value types
 _INT = r"(\d+)"
 _FLOAT = r"([\+\-]?\d+\.?\d*(?:[eE][\+\-]?\d+)?)"
 _COMPLEX = f"(?P<real>{_FLOAT})" + r"\s+" + f"(?P<imag>{_FLOAT})"
@@ -435,7 +331,7 @@ _COMPILED_PATTERNS = {
 
 
 def _get_pattern(type_: tx.Any, compiled: bool = False) -> re.Pattern:
-    # Handle enums by using the pattern of their underlying type
+    # An enum uses the pattern of its underlying type.
     if isinstance(type_, type):
         if issubclass(type_, int):
             type_ = int
@@ -456,17 +352,12 @@ def _to_type(value: str, type_: tx.Any) -> tx.Any:
 def _read_key(
     line: str, key_dict: tx.Optional[dict] = None
 ) -> tx.Tuple[tx.Optional[str], tx.Optional[str]]:
-    """Read one `key = value` line from an LTA file
+    """Read a `key = value` line.
 
-    Parameters
-    ----------
-    line : str
-    format : type in {int, float, str}
-
-    Returns
-    -------
-    object or tuple or None
-
+    `key_dict` maps known keys to the type, or sequence of types, of their
+    values. The value of a known key is converted, and the value of any other
+    key is returned as a string. `(None, None)` is returned when the line is
+    not a `key = value` line.
     """
     key_dict = key_dict or dict()
 
@@ -485,7 +376,7 @@ def _read_key(
             )
         match = pattern.match(value)
         if match:
-            if match.groupdict():  # complex
+            if match.groupdict():
                 value = complex(*map(float, match.groupdict().values()))
             elif isinstance(format, type):
                 value = _to_type(match.group(1), format)
@@ -499,18 +390,10 @@ def _read_key(
 def _read_values(
     line: str, format: tx.Union[type, tx.Sequence[type]]
 ) -> tx.Optional[tx.Union[str, int, float, tx.Tuple]]:
-    """Read one `*values` line from an LTA file
+    """Read a `*values` line, given the type or types of the values.
 
-    Parameters
-    ----------
-    line : str
-    format : [sequence of] type
-        One of {int, float, str}
-
-    Returns
-    -------
-    object or tuple or None
-
+    The result is a single value, a tuple of values, or `None` when the line
+    does not match.
     """
     pattern = _get_pattern("whitespace")
     if isinstance(format, type):
@@ -537,29 +420,21 @@ def _write_key(
     sep: tx.Union[int, str] = 1,
     fmt: tx.Optional[tx.Union[str, tx.Dict[tx.Type, str]]] = None,
 ) -> str:
-    """Write a `key = value` line in an LTA file.
+    """Write a `key = value` line.
 
     Parameters
     ----------
     key : str
-        Key to write.
-    value : [sequence of] int or float or str or enum
-        Value(s) to write.
-    sep : int | str
-        The separator to use between values.
-        If an integer, use that many spaces.
-    fmt : str or dict | None
-        The format string(s) to use for values.
-        If a string, use that for all values.
-        If a dict, use the format corresponding to the type of each value.
-        If None, use a default format based on the type of each value.
-
-    Returns
-    -------
-    str
-
+        The key.
+    value : int, float, str, Enum or sequence of these
+        The value or values.
+    sep : int or str, default=1
+        The separator between values. An integer gives a number of spaces.
+    fmt : str or dict, optional
+        The format of the values. A string applies to all values, a dictionary
+        maps value types to formats, and `None` uses a default for each type.
     """
-    return f"{key:9s} = {_write_values(value, sep, fmt)}"
+    return f"{key:9s} = {_write_values(value, sep, fmt)}".rstrip()
 
 
 def _write_values(
@@ -569,67 +444,46 @@ def _write_values(
     sep: tx.Union[int, str] = 1,
     fmt: tx.Optional[tx.Union[str, tx.Dict[tx.Type, str]]] = None,
 ) -> str:
-    """Write a `*values` line in an LTA file.
+    """Write a `*values` line.
 
-    Parameters
-    ----------
-    value : [sequence of] int or float or str or enum
-        Value(s) to write.
-    sep : int | str
-        The separator to use between values.
-        If an integer, use that many spaces.
-    fmt : str or dict | None
-        The format string(s) to use for values.
-        If a string, use that for all values.
-        If a dict, use the format corresponding to the type of each value.
-        If None, use a default format based on the type of each value.
-
-    Returns
-    -------
-    str
-
+    The parameters are those of [`_write_key`][].
     """
     fmt = fmt or {}
 
     if isinstance(value, Enum):
-        # Enum -> defer to its value + comment with its name
+        # An enum is written as its value, with its name in a trailing
+        # comment.
         return str(value.value) + f"  # {value.name}"
 
     if isinstance(value, str):
-        # Str -> use appropriate format
         if isinstance(fmt, dict):
             fmt = fmt.get(str, "{:s}")
         return fmt.format(value)
 
     if isinstance(value, int):
-        # Int -> use appropriate format
         if isinstance(fmt, dict):
             fmt = fmt.get(int, "{:d}")
         return fmt.format(value)
 
     if isinstance(value, float):
-        # Float -> use appropriate format
         if isinstance(fmt, dict):
             fmt = fmt.get(float, "{:6.4f}")
         return fmt.format(value)
 
     if isinstance(value, complex):
-        # Complex -> write as two values, separated by a single space.
+        # A complex number is written as two values separated by a space.
         if isinstance(fmt, dict):
             fmt = fmt.get(complex, "{:+.6f} {:+.6f}   ")
         return fmt.format(value.real, value.imag)
 
     else:
-        # Sequence of values -> separate by sep.
         if isinstance(sep, int):
             sep = " " * sep
         return sep.join([_write_values(v, fmt=fmt) for v in value])
 
 
 def _is_optional(type_: tx.Any) -> tx.Tuple[bool, tx.Any]:
-    """
-    Check if a type hint is optional, and return the underlying type.
-    """
+    """Return whether a type hint is optional, and the underlying type."""
     if tx.get_origin(type_) is tx.Optional:
         return True, tx.get_args(type_)[0]
     if tx.get_origin(type_) is tx.Union and type(None) in tx.get_args(type_):

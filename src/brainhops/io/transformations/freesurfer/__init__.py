@@ -1,3 +1,5 @@
-__all__ = ["lta"]
+"""Readers and writers of FreeSurfer transformation formats."""
 
-from . import lta
+__all__ = ["lta", "m3z", "regdat"]
+
+from . import lta, m3z, regdat

@@ -1,27 +1,26 @@
 __all__ = [
-    "LTACoordinateSystem",
-    "LTAVoxelSystem",
-    "LTAScaledSystem",
-    "LTAPhysicalSystem",
+    "LtaCoordinateSystem",
+    "LtaVoxelSystem",
+    "LtaScaledSystem",
+    "LtaPhysicalSystem",
 ]
 
-# externals
 import typing_extensions as tx
+from bagof.magic import KwOnly
 
-# internals
 from brainhops.datamodel import axes as _axes
-from brainhops.datamodel import orientation as _orientation
+from brainhops.datamodel import orientations as _orientation
 from brainhops.datamodel import systems as _systems
 
-# local
-from ._matrix_utils import _get_orient
-from ._struct import LTAStruct
+from ._matrix_utils import get_orient
+from ._raw import LtaRaw
 
-# type hints
-_3SpatialAxes = tx.Tuple[
-    _axes.SpatialAxis,
-    _axes.SpatialAxis,
-    _axes.SpatialAxis,
+# The axes are an `AxisTuple`, as in every coordinate system. A plain tuple
+# would replace the type of the field that the base class declares.
+_3SpatialAxes = _axes.AxisTuple[
+    _axes.SpaceAxis,
+    _axes.SpaceAxis,
+    _axes.SpaceAxis,
 ]
 
 
@@ -35,100 +34,151 @@ def _make_axes(
     else:
         orientation = (None,) * 3
     return tuple(
-        _axes.SpatialAxis(name=name, unit=unit, orientation=orient)
+        _axes.SpaceAxis(name=name, unit=unit, orientation=orient)
         for name, orient in zip(names, orientation)
     )
 
 
-class LTACoordinateSystem(
-    _systems.SpatialCoordinateSystem3D,
-    reverse=False,  # We want `struct` to be the last field.
-):
-    """Base class for coordinate systems specific to LTA files.
+def name_keywords(raw: LtaRaw.VolumeInfo) -> tx.Dict[str, str]:
+    """Return the name that a volume gives its system, as keyword arguments.
 
-    Concrete subclasses
-    -------------------
-    LTAVoxelSystem
-        Voxel space (unitless) of a volume.
-        Coordinate (0,0,0) is the center of the first (corner) voxel.
-        Axes correspond to the F-ordered dimensions of the volume,
-        where the first axis is the fastest changing in memory.
-    LTAScaledSystem
-        Scaled voxel space (in mm) of a volume.
-        Coordinate (0,0,0) is the center of the first (corner) voxel.
-        Axes correspond to the F-ordered dimensions of the volume,
-        where the first axis is the fastest changing in memory.
-    LTAPhysicalSystem
-        Physical space of a volume (source or destination).
-        Coordinate (0,0,0) is the center of volume.
-        Axes correspond to the F-ordered dimensions of the volume,
-        where the first axis is the fastest changing in memory.
+    The name is the file name of the volume, or else its role (`"src"` or
+    `"dst"`). A bare `VolumeInfo` with neither gives nothing, and the system
+    keeps the default name of its class.
+    """
+    name = raw.filename or getattr(raw, "NAME", None)
+    return {"name": name} if name else {}
+
+
+# Voxel coordinates count samples, whereas scaled and physical coordinates
+# are in millimetres.
+_INDEX = "index"
+_MM = "mm"
+
+
+class LtaCoordinateSystem(_systems.SpatialCoordinateSystem3D):
+    """Base class of the coordinate systems specific to LTA files.
+
+    There are three concrete systems, which all have axes that follow the
+    dimensions of the volume in Fortran order (the first axis is the fastest
+    in memory). [`LtaVoxelSystem`][] is the unitless voxel space, whose origin
+    is the center of the first corner voxel. [`LtaScaledSystem`][] is the
+    voxel space scaled to millimetres, with the same origin.
+    [`LtaPhysicalSystem`][] is the physical space of the source or
+    destination volume, whose origin is the center of the volume.
+
+    A system built from the geometry block of an LTA file keeps that block
+    in `raw`, so that a transformation between two such systems can write
+    the block back to a file.
     """
 
     ...
 
 
-class LTAVoxelSystem(LTACoordinateSystem, _systems.FVoxelCoordinateSystem):
-    """Voxel space (unscaled) of a volume (source or destination)."""
+class LtaVoxelSystem(LtaCoordinateSystem, _systems.FVoxelCoordinateSystem):
+    """Unscaled voxel space of a source or destination volume."""
 
-    name: str = "voxel"
-    axes: _3SpatialAxes = _make_axes(("i", "j", "k"))
-    struct: tx.Optional[LTAStruct.VolumeInfo] = None
+    name: ... = "voxel"
+    axes: _3SpatialAxes = _make_axes(("i", "j", "k"), unit=_INDEX)
+    raw: KwOnly[tx.Optional[LtaRaw.VolumeInfo]] = None
+    """The geometry block of the volume, or `None` without one."""
 
     @classmethod
-    def from_struct(
+    def from_raw(
         cls,
-        struct: LTAStruct.VolumeInfo,
+        raw: LtaRaw.VolumeInfo,
         names: tx.Tuple[str, str, str] = ("i", "j", "k"),
     ) -> tx.Self:
+        """Return the voxel system of the volume described by `raw`.
+
+        Parameters
+        ----------
+        raw : LtaRaw.VolumeInfo
+            The geometry block of the volume, which the system keeps.
+        names : tuple of str, default=("i", "j", "k")
+            The names of the three axes.
+
+        Returns
+        -------
+        Self
+            The system, named after the file of the volume or its role.
+        """
         return cls(
-            name=struct.filename or struct.NAME,
-            axes=_make_axes(names, orientation=_get_orient(struct)),
-            struct=struct,
+            **name_keywords(raw),
+            axes=_make_axes(names, unit=_INDEX, orientation=get_orient(raw)),
+            raw=raw,
         )
 
 
-class LTAScaledSystem(LTACoordinateSystem, _systems.FVoxelCoordinateSystem):
-    """Voxel space (scaled) of a volume (source or destination)."""
+class LtaScaledSystem(LtaCoordinateSystem, _systems.FVoxelCoordinateSystem):
+    """Voxel space of a volume, scaled to millimetres."""
 
-    name: str = "scaled"
-    axes: _3SpatialAxes = _make_axes(("x", "y", "z"), unit="mm")
-    struct: tx.Optional[LTAStruct.VolumeInfo] = None
+    name: ... = "scaled"
+    axes: _3SpatialAxes = _make_axes(("x", "y", "z"), unit=_MM)
+    raw: KwOnly[tx.Optional[LtaRaw.VolumeInfo]] = None
+    """The geometry block of the volume, or `None` without one."""
 
     @classmethod
-    def from_struct(
+    def from_raw(
         cls,
-        struct: LTAStruct.VolumeInfo,
+        raw: LtaRaw.VolumeInfo,
         names: tx.Tuple[str, str, str] = ("x", "y", "z"),
     ) -> tx.Self:
+        """Return the scaled system of the volume described by `raw`.
+
+        Parameters
+        ----------
+        raw : LtaRaw.VolumeInfo
+            The geometry block of the volume, which the system keeps.
+        names : tuple of str, default=("x", "y", "z")
+            The names of the three axes.
+
+        Returns
+        -------
+        Self
+            The system, named after the file of the volume or its role.
+        """
         return cls(
-            name=struct.filename or struct.NAME,
-            units="mm",
-            axes=_make_axes(names, orientation=_get_orient(struct)),
-            struct=struct,
+            **name_keywords(raw),
+            axes=_make_axes(names, unit=_MM, orientation=get_orient(raw)),
+            raw=raw,
         )
 
 
-class LTAPhysicalSystem(LTACoordinateSystem, _systems.FVoxelCoordinateSystem):
-    """Physical space of a volume (source or destination).
+class LtaPhysicalSystem(LtaCoordinateSystem, _systems.FVoxelCoordinateSystem):
+    """Physical space of a volume.
 
-    This is the scaled voxel space, with an additional shift such that
-    the origin is at the center of the volume rather than the corner.
+    The physical space is the scaled voxel space, shifted so that its origin
+    lies at the center of the volume rather than at its corner.
     """
 
-    name: str = "physical"
-    axes: _3SpatialAxes = _make_axes(("x", "y", "z"), unit="mm")
-    struct: tx.Optional[LTAStruct.VolumeInfo] = None
+    name: ... = "physical"
+    axes: _3SpatialAxes = _make_axes(("x", "y", "z"), unit=_MM)
+    raw: KwOnly[tx.Optional[LtaRaw.VolumeInfo]] = None
+    """The geometry block of the volume, or `None` without one."""
 
     @classmethod
-    def from_struct(
+    def from_raw(
         cls,
-        struct: LTAStruct.VolumeInfo,
+        raw: LtaRaw.VolumeInfo,
         names: tx.Tuple[str, str, str] = ("x", "y", "z"),
     ) -> tx.Self:
+        """Return the physical system of the volume described by `raw`.
+
+        Parameters
+        ----------
+        raw : LtaRaw.VolumeInfo
+            The geometry block of the volume, which the system keeps.
+        names : tuple of str, default=("x", "y", "z")
+            The names of the three axes.
+
+        Returns
+        -------
+        Self
+            The system, named after the file of the volume or its role.
+        """
         return cls(
-            name=struct.filename or struct.NAME,
-            units="mm",
-            axes=_make_axes(names, orientation=_get_orient(struct)),
-            struct=struct,
+            **name_keywords(raw),
+            axes=_make_axes(names, unit=_MM, orientation=get_orient(raw)),
+            raw=raw,
         )

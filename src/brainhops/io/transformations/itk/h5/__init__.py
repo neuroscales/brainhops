@@ -1,80 +1,60 @@
-"""
-ITK binary transformations are saved in H5 format and support a variety
-of (chained) transformations.
+"""ITK transforms stored in HDF5 (`.h5`) files.
 
-They support the same transformation types as the text-based TFM format,
-although TFM files are rarely used to store displacement fields, which are
-usually stored in H5 files.
-
-The supported displacement fields have the following encoding:
+HDF5 files hold the same transform types as text files, but they are the
+usual container for warps, which text files rarely store. The two warp
+blocks are encoded as follows.
 
 * `BSplineTransform`
-  Deforms space using a sparse regular grid of control points to
-  represent free-form distortions.
+  This transform deforms space with a sparse regular grid of control
+  points, which represents a free-form distortion.
 
   - `Parameters`:
-    Array of multi-dimensional deformation vector displacements (x, y, z)
-    for every single control point in the grid.
+    Cubic B-spline coefficients, stored as one scalar coefficient image
+    per spatial axis, back to back.
 
     * Total count = (Number of Grid Control Points) x Spatial Dimension.
 
   - `FixedParameters`:
-    Information describing the spatial bounds of the grid:
+    The geometry of the grid, laid out as follows:
 
     * `[0-2]`  Grid Size (number of control points along each axis)
     * `[3-5]`  Grid Origin (physical starting coordinates)
     * `[6-8]`  Grid Spacing (physical distance between control points)
     * `[9-17]` Grid Direction Matrix (orientation of the grid, 3 x 3 row-major)
 
- * `DisplacementFieldTransform`
-    A dense deformation map where every individual pixel/voxel in the
-    image gets its own explicit displacement vector.
+* `DisplacementFieldTransform`
+  This transform is a dense deformation map, in which every voxel of the
+  image has its own displacement vector.
 
-    - `Parameters`:
-      Multi-dimensional displacement values for every voxel.
+  - `Parameters`:
+    The displacement vectors of all voxels.
 
-      * Total count = (Total Image Voxels) x Spatial Dimension.
+    * Total count = (Total Image Voxels) x Spatial Dimension.
 
-    - `FixedParameters`:
-      Empty. The transform topology matches the physical coordinate space
-      of the primary image metadata instead.
+  - `FixedParameters`:
+    The geometry of the voxel grid, laid out as for `BSplineTransform`.
 
-Furthermore, the H5 format supports nested chained transforms. A group of
-chained transforms is encoded by a group with class name `CompositeTransform`,
-whose `Parameters` and `FixedParameters` are empty, and whose children
-are the individual transform blocks.
+## Composite transforms
 
-## Approximate specification
+A composite file, such as the ANTs `<prefix>Composite.h5`, starts with a
+`CompositeTransform` block without parameters, followed by the blocks of its
+transform queue from front to back. ITK applies the queue from back to front,
+so the file `[Composite, T0, T1]` maps `x` to `T0(T1(x))`. A brainhops
+[`Sequence`][brainhops.datamodel.transformations.Sequence] lists
+transformations in application order, so the reader returns `[T1, T0]`.
 
-### 1. File Level Attributes
+When a file holds several blocks without a composite header, the blocks are
+separate transforms, and the reader loads only one of them. By default the
+reader loads the first one and warns that there are others, as SimpleITK's
+`ReadTransform` does. Another transform can be selected with `position=`, as
+in `H5Transform.from_file(path, position=1)`.
 
-At the root directory level (`/`), the format embeds global provenance
-metadata to validate software compatibility. These are saved as standard
-HDF5 Attributes or standalone datasets:
+## File layout
 
-* `/ITKVersion`: String attribute tracking the compiling library version
-  (e.g., "5.3.0").
-* `/HDFVersion`: String attribute detailing the underlying dataset
-  library version.
-* `/OSName`: String attribute indicating the operating system name.
-* `/OSVersion`: String attribute indicating the operating system version.
-
-### 2. The `/TransformGroup` Directory Hierarchy
-
-All transformation records are wrapped inside a top-level group path
-named exactly `/TransformGroup`.
-
-If a file contains a chain of transforms or a `CompositeTransform`, they
-are stored inside numerical sub-groups corresponding sequentially to
-their execution stack order:
-* `/TransformGroup/0`
-* `/TransformGroup/1`
-* `/TransformGroup/2`
-
-### 3. Internal Group Structure
-
-Every numerical sub-group (e.g., `/TransformGroup/0`) must contain the
-following specific objects:
+The root holds the provenance strings `/ITKVersion`, `/HDFVersion`,
+`/OSName` and `/OSVersion`. The blocks are sub-groups of `/TransformGroup`
+named by their position from zero, and ITK orders them numerically (`10`
+comes after `9`, not after `1`). Every block group contains:
 
 ```text
 /TransformGroup
@@ -84,37 +64,39 @@ following specific objects:
        └── TransformFixedParameters  (Dataset: 1D Floating-point array)
 ```
 
-1. `TransformType`
+`TransformType` is the C++ name of the ITK class with its precision and
+dimensions, such as `"AffineTransform_double_3_3"`. The two parameter
+arrays are 1-D float or double datasets. Older ITK versions misspelled
+them `TranformParameters` and `TranformFixedParameters`, and both
+spellings are read.
 
-    * Data Type: String (Variable length or fixed character array).
-    * Specification: Holds the exact C++ Run-Time Type Information (RTTI)
-      name of the ITK class.
-    * Example Value: "AffineTransform_double_3_3" or
-      "BSplineTransform_double_3_3".
+## Records
 
-2. `TransformParameters`
-
-    * Data Type: 1D Array of HDF5 Floats
-      (H5T_NATIVE_FLOAT or H5T_NATIVE_DOUBLE).
-    * Specification: Stores the optimisable/variable coefficients of the
-      transform.
-    * Note on Bug-Compatibility: To maintain backward compatibility with
-    a legacy spelling error in older ITK versions, modern ITK parsers
-    fallback to search for `TranformParameters` (missing the "s" in "Trans")
-    if `TransformParameters` is missing.
-
-3. `TransformFixedParameters`
-
-    * Data Type: 1D Array of HDF5 Floats
-      (H5T_NATIVE_FLOAT or H5T_NATIVE_DOUBLE).
-    * Specification: Stores structural constants (such as centers of
-      rotation or deformation grid bounds).
-    * Note on Bug-Compatibility: The parser will fall back to look for
-      the legacy misspelled string `TranformFixedParameters` if the
-      properly spelled version cannot be indexed.
+The root strings and the blocks of a file are held as an
+[`H5Raw`][brainhops.io.transformations.itk.h5.H5Raw] record by
+[`H5Metadata`][brainhops.io.transformations.itk.h5.H5Metadata], the
+metadata of the file, and an
+[`H5Transform`][brainhops.io.transformations.itk.h5.H5Transform] decodes
+its chain from the record when it is first used. The parameters of the
+warps are read lazily by default, through a
+[`H5ArrayProxy`][brainhops.io.common.hdf5.H5ArrayProxy] that opens
+the file again by its name, and at once with `load=True` or when the file
+is read from a stream. No object keeps the file open. A transformation
+is written as ITK writes an `.h5` file, and the parameters of its warps
+are read before the file is opened, so that a file can be written over
+the one that it was read from.
 """
 
-__all__ = ["H5Transform", "H5Header", "H5TransformParser", "DelayedH5Array"]
+__all__ = [
+    "H5ArrayProxy",
+    "H5Header",
+    "H5Metadata",
+    "H5Raw",
+    "H5Transform",
+]
 
-from ._parser import DelayedH5Array, H5Header, H5TransformParser
+from brainhops.io.common.hdf5 import H5ArrayProxy
+
+from ._metadata import H5Metadata
+from ._raw import H5Header, H5Raw
 from ._xform import H5Transform

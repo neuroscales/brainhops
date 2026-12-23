@@ -29,7 +29,9 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to Ubuntu 26.04, for which setup-python has no
+    # Python 3.8, the oldest version that the test matrix supports.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
@@ -47,4 +49,5 @@ jobs:
           pip install -e .[test]
       - name: Test with pytest
         shell: bash
-        run: pytest
+        # Run the tests in parallel, one process per CPU.
+        run: pytest -n auto

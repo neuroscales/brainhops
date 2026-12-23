@@ -1,0 +1,434 @@
+"""Access to the slides that OpenSlide reads, and the lazy array of a level.
+
+OpenSlide opens a slide by the name of a local file, and it reads the pixels
+of a level region by region. This module finds the local file of a path or
+of a stream, copies content into a temporary file when there is none, and
+detects the vendor of a file. It also defines the lazy array that a level of
+a slide holds in `rawdata`, which reads only the region that it is
+indexed with.
+"""
+
+# stdlib
+import functools
+import math
+import os
+import shutil
+import tempfile
+import weakref
+
+# dependencies
+import numpy as np
+import typing_extensions as tx
+from bagof.magic import NoRepr
+
+# core
+from brainhops._core import path
+
+# io
+from brainhops._core.backends import has_dask, is_lazy
+from brainhops._core.dependencies import openslide
+from brainhops._core.proxy import StoredProxy
+from brainhops._core.typing import ArrayProtocol
+from brainhops.io.base.parsers import ParserContentError
+
+# this format
+from ._raw import OpenSlideRaw
+
+# Each dask chunk groups whole tiles until it is at least this many pixels
+# wide along each axis, or until it covers the whole axis.
+_MIN_CHUNK = 1024
+
+# The size of a tile along an axis for which the slide records none.
+_DEFAULT_TILE = 256
+
+
+def require_openslide() -> tx.Any:
+    """Return the module `openslide`.
+
+    Raises
+    ------
+    ImportError
+        If openslide-python or the OpenSlide library is not installed.
+    """
+    if openslide is None:
+        raise ImportError(
+            "Reading whole-slide images needs openslide-python and the "
+            "OpenSlide library: pip install brainhops[openslide]"
+        )
+    return openslide
+
+
+# ----------------------------------------------------------------------
+#   FILES
+# ----------------------------------------------------------------------
+
+
+def local_path(file: tx.Any) -> tx.Optional[path.Path]:
+    """Return the local file of a path or of an open file.
+
+    OpenSlide opens slides by name only. A path names a local file when its
+    protocol is local, and an open file does when its `name` attribute
+    names an existing file.
+
+    Parameters
+    ----------
+    file : str or PathLike or IO
+        A path or an open file.
+
+    Returns
+    -------
+    Path or None
+        The path of the local file, or `None` when OpenSlide cannot open
+        the file by name.
+    """
+    file = path.as_path_or_stream(file)
+    if not isinstance(file, path.Path):
+        name = getattr(file, "name", None)
+        if not isinstance(name, str):
+            return None
+        file = path.Path(name)
+    return file if file.is_local() and file.is_file() else None
+
+
+def detect(filename: path.Path) -> tx.Tuple[str, int]:
+    """Return the vendor and the number of levels of a local file.
+
+    Every format class of the package sniffs the same file, so the result
+    is cached. The modification time and the size of the file are part of
+    the key of the cache, so that a file that changed is detected again.
+
+    Parameters
+    ----------
+    filename : Path
+        The path of a local file.
+
+    Returns
+    -------
+    tuple of (str, int)
+        The vendor, as `OpenSlide.detect_format` names it, and the number
+        of levels, or `("", 0)` when OpenSlide cannot read the file or is
+        not installed.
+    """
+    if openslide is None:
+        return "", 0
+    stat = filename.stat()
+    # OpenSlide opens a file by its name, which is also the key of the
+    # cache.
+    return _detect(os.path.abspath(filename), stat.st_mtime_ns, stat.st_size)
+
+
+class Slide:
+    """A slide that OpenSlide reads, opened on first use.
+
+    A slide is the local file that OpenSlide opens. The lazy arrays of the
+    levels of the slide share one `Slide`, which opens the file once and
+    keeps it open. The file is closed, and a temporary copy is deleted,
+    when the last object that uses the slide is garbage-collected. A record
+    never holds a slide, so that metadata keeps no open file.
+    """
+
+    def __init__(
+        self, filename: path.Path, tempdir: tx.Optional[str] = None
+    ) -> None:
+        self.filename = filename
+        """The path of the local file that OpenSlide opens."""
+        self._state: tx.Dict[str, tx.Any] = {"tempdir": tempdir}
+        weakref.finalize(self, _release, self._state)
+
+    @classmethod
+    def from_content(
+        cls, content: bytes, name: tx.Optional[str] = None
+    ) -> "Slide":
+        """Return a slide whose content is written to a temporary file.
+
+        OpenSlide opens slides by name only, so content without a local file
+        is first written to a file in a new temporary directory. The file
+        keeps the extension of `name`, because OpenSlide recognises a MIRAX
+        slide by its extension. A slide made of several files, such as a
+        MIRAX, Hamamatsu VMS or DICOM slide, cannot be read this way, since
+        the directory holds only the one file.
+
+        Parameters
+        ----------
+        content : bytes
+            The content of the file.
+        name : str, optional
+            The name of the original file, whose extension is kept.
+
+        Returns
+        -------
+        Slide
+            The slide, which deletes the temporary directory when it is
+            garbage-collected.
+        """
+        tempdir = tempfile.mkdtemp(prefix="brainhops-openslide-")
+        filename = path.Path(tempdir) / ("slide" + _extension(name))
+        filename.write_bytes(content)
+        return cls(filename, tempdir)
+
+    @property
+    def handle(self) -> tx.Any:
+        """The open `openslide.OpenSlide` object of the slide.
+
+        Raises
+        ------
+        ParserContentError
+            If OpenSlide cannot read the file.
+        """
+        handle = self._state.get("handle")
+        if handle is None:
+            handle = open_handle(self.filename)
+            self._state["handle"] = handle
+        return handle
+
+
+def open_handle(filename: path.Path) -> tx.Any:
+    """Open a local file with OpenSlide.
+
+    Parameters
+    ----------
+    filename : Path
+        The path of a local file.
+
+    Returns
+    -------
+    openslide.OpenSlide
+        The open slide, which the caller closes.
+
+    Raises
+    ------
+    ImportError
+        If OpenSlide is not installed.
+    ParserContentError
+        If OpenSlide cannot read the file.
+    """
+    module = require_openslide()
+    try:
+        # OpenSlide opens a file by its name, given as a string.
+        return module.OpenSlide(os.fspath(filename))
+    except Exception as e:
+        raise ParserContentError(
+            f"OpenSlide cannot read this file: {e}"
+        ) from e
+
+
+def read_associated(slide: Slide, name: str) -> np.ndarray:
+    """Read an associated image of a slide, composited onto white.
+
+    Parameters
+    ----------
+    slide : Slide
+        The slide.
+    name : str
+        The name of the associated image, such as `"label"`.
+
+    Returns
+    -------
+    np.ndarray
+        The image, as an F-ordered `(x, y, c)` RGB `uint8` array.
+
+    Raises
+    ------
+    KeyError
+        If the slide has no associated image of that name.
+    """
+    image = slide.handle.associated_images[name]
+    rgba = np.asarray(image.convert("RGBA"))
+    a = rgba[..., 3:4].astype(np.uint16)
+    rgb = rgba[..., :3].astype(np.uint16) * a + 255 * (255 - a) + 127
+    rgb = (rgb // 255).astype(np.uint8)
+    return np.ascontiguousarray(rgb).transpose(1, 0, 2)
+
+
+# ----------------------------------------------------------------------
+#   LAZY LEVEL
+# ----------------------------------------------------------------------
+
+
+class SlideArray(StoredProxy):
+    """A lazy array of one level of a slide, which reads only what is selected.
+
+    The array holds the slide, the record of the slide and the index of the
+    level in the record, and it knows its shape, its type and its background
+    colour from the record, without opening the file. It presents the level
+    as an F-ordered `(x, y, c)` RGB `uint8` array whose row 0 is the top of
+    the slide. Indexing it returns another lazy array (see
+    [`StoredProxy`][]), and converting that array with `numpy.asarray` reads
+    the region that it covers with `read_region`. OpenSlide decodes RGBA
+    pixels whose alpha channel only marks the pixels outside the scanned
+    area, and these pixels are composited onto the background colour of the
+    slide.
+
+    The reader option `lazy`, which the array keeps, decides whether the
+    data of the level is this array itself or a dask array of whole tiles
+    over it, as [`view`][] describes.
+    """
+
+    # --- magic attributes ----
+
+    slide: NoRepr[tx.Any]
+    """The slide whose level the array reads."""
+
+    record: NoRepr[OpenSlideRaw]
+    """The record of the slide."""
+
+    level: int = 0
+    """The index of the level in the record."""
+
+    lazy: tx.Optional[bool] = None
+    """
+    Whether the data is a dask array, or `None` for the array backend to
+    decide.
+    """
+
+    # --- properties ----
+
+    @property
+    def shape(self) -> tx.Tuple[int, ...]:
+        """The shape of the level: width, height and three samples."""
+        return tuple(int(n) for n in self.record.levels[self.level].shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        """The type of the pixels."""
+        return np.dtype(self.record.levels[self.level].dtype)
+
+    @property
+    def chunks(self) -> tx.Tuple[int, int, int]:
+        """The blocks that group whole tiles of the level."""
+        return _chunks(self.record, self.level, self.shape)
+
+    # --- methods ----
+
+    def view(self) -> ArrayProtocol:
+        """Return the data of the level, without reading any pixel.
+
+        The data is a dask array whose chunks group whole tiles when
+        `lazy` is true, or when `lazy` is `None` and the backend setting
+        reads a level of this size lazily. Otherwise, and whenever
+        dask is not installed, the data is this array, which reads the
+        region that it selects when it is converted.
+
+        Returns
+        -------
+        SlideArray or dask.array.Array
+            The data of the level.
+        """
+        lazy = self.lazy
+        if not has_dask():
+            return self
+        if lazy is None:
+            lazy = is_lazy(self.nbytes)
+        if not lazy:
+            return self
+        return self.to_dask(lock=False)
+
+    def _read(self, index: tx.Tuple[tx.Any, ...]) -> np.ndarray:
+        # The region that the x and y indices cover is read, and the steps
+        # and the sample index are applied to it.
+        bounds = []
+        within = []
+        for item in index[:2]:
+            if isinstance(item, int):
+                bounds.append((item, item + 1))
+                within.append(0)
+            else:
+                bounds.append((item.start, item.stop))
+                within.append(slice(None, None, item.step))
+        (x0, x1), (y0, y1) = bounds
+        out = self._read_region(x0, y0, x1 - x0, y1 - y0)
+        return out[tuple(within) + (index[2],)]
+
+    def _read_region(
+        self, x: int, y: int, width: int, height: int
+    ) -> np.ndarray:
+        """Read a region given in level pixels, as an `(x, y, c)` RGB array."""
+        if width <= 0 or height <= 0:
+            return np.zeros((max(width, 0), max(height, 0), 3), np.uint8)
+        downsample = self.record.levels[self.level].downsample
+        location = (int(round(x * downsample)), int(round(y * downsample)))
+        image = self.slide.handle.read_region(
+            location, self.level, (int(width), int(height))
+        )
+        rgba = np.asarray(image)
+        alpha = rgba[..., 3:4]
+        rgb = rgba[..., :3]
+        if not (alpha == 255).all():
+            # read_region returns RGBA that is not premultiplied by alpha
+            background = _hex_colour(self.record.background_color)
+            a = alpha.astype(np.uint16)
+            rgb = (
+                rgb.astype(np.uint16) * a + background * (255 - a) + 127
+            ) // 255
+            rgb = rgb.astype(np.uint8)
+        return np.ascontiguousarray(rgb).transpose(1, 0, 2)
+
+
+# ----------------------------------------------------------------------
+#   HELPERS
+# ----------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=64)
+def _detect(filename: str, mtime: int, size: int) -> tx.Tuple[str, int]:
+    """Return the vendor and the number of levels of a file, or `("", 0)`.
+
+    The modification time and the size only serve as the key of the cache.
+    """
+    del mtime, size
+    try:
+        vendor = openslide.OpenSlide.detect_format(filename)
+        if not vendor:
+            return "", 0
+        with openslide.OpenSlide(filename) as slide:
+            return str(vendor), int(slide.level_count)
+    except Exception:
+        return "", 0
+
+
+def _release(state: tx.Dict[str, tx.Any]) -> None:
+    """Close the slide of a `Slide` and delete its temporary directory."""
+    handle = state.pop("handle", None)
+    if handle is not None:
+        handle.close()
+    tempdir = state.pop("tempdir", None)
+    if tempdir is not None:
+        shutil.rmtree(tempdir, ignore_errors=True)
+
+
+def _extension(name: tx.Optional[str]) -> str:
+    """Return the extension of a file name, or an empty string."""
+    if not name:
+        return ""
+    return os.path.splitext(str(name))[1]
+
+
+def _hex_colour(text: tx.Optional[str]) -> np.ndarray:
+    """Convert an `RRGGBB` string to three bytes, white if it is invalid."""
+    try:
+        value = int(str(text), 16)
+    except (TypeError, ValueError):
+        value = 0xFFFFFF
+    return np.array(
+        [(value >> 16) & 255, (value >> 8) & 255, value & 255], dtype=np.uint16
+    )
+
+
+def _chunks(
+    record: OpenSlideRaw, level: int, shape: tx.Tuple[int, ...]
+) -> tx.Tuple[int, int, int]:
+    """Return the dask chunks of a level, which group whole tiles.
+
+    The size of a tile is read from the properties
+    `openslide.level[<i>].tile-width` and `tile-height` of the record, and
+    is 256 pixels along an axis for which the slide records none.
+    """
+    chunks = []
+    for name, n in (("width", shape[0]), ("height", shape[1])):
+        tile = record.properties.get(f"openslide.level[{level}].tile-{name}")
+        try:
+            tile = max(int(tile), 1)
+        except (TypeError, ValueError):
+            tile = _DEFAULT_TILE
+        chunks.append(min(n, tile * max(1, math.ceil(_MIN_CHUNK / tile))))
+    return chunks[0], chunks[1], shape[2]

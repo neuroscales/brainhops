@@ -1,0 +1,301 @@
+"""JPEG 2000 samples: the lazy array that decodes them with Pillow.
+
+Pillow decodes a whole resolution level at once, with OpenJPEG. Its own
+`reduce` rounds the size of a reduced level instead of taking its
+ceiling, and the decoder then refuses a level whose size is not a
+multiple of its factor, so a level is decoded here with the size that
+the codestream defines (ITU-T T.800, B.5).
+"""
+
+# stdlib
+from io import BytesIO
+
+# dependencies
+import numpy as np
+import typing_extensions as tx
+from bagof.magic import NoRepr
+from PIL import Image, ImageFile
+
+from brainhops._core import path
+
+# internals
+from brainhops._core.path import is_same_file
+from brainhops._core.properties import alias
+from brainhops._core.proxy import StoredProxy
+from brainhops._core.streams import preserve_position
+from brainhops.io.base.parsers import ParserContentError, ParserExistsError
+from brainhops.io.images.pillow._internal_api import pillow_to_array
+
+# this format
+from ._raw import Jpeg2000Raw, read_record
+
+
+class Jpeg2000Source:
+    """Where a JPEG 2000 file lies, so that it can be decoded again.
+
+    The source is the path of a local file, which is opened each time a
+    level is decoded, or the bytes of any other file, held in memory. It
+    keeps no file open.
+    """
+
+    def __init__(
+        self,
+        filename: tx.Optional[path.FilenameLike] = None,
+        content: tx.Optional[bytes] = None,
+    ) -> None:
+        if (filename is None) == (content is None):
+            raise ValueError("Give either a filename or the content.")
+        self.filename: tx.Optional[path.Path] = (
+            None if filename is None else path.Path(filename)
+        )
+        """The path of a local file, or `None`."""
+        self.content = content
+        """The bytes of the file, or `None` for a local file."""
+
+    def open(self) -> tx.BinaryIO:
+        """Open the file in binary mode, as a context manager."""
+        if self.filename is not None:
+            return self.filename.open("rb")
+        return BytesIO(self.content)
+
+    def read(self) -> bytes:
+        """Return the bytes of the file."""
+        if self.content is not None:
+            return self.content
+        return self.filename.read_bytes()
+
+    def is_file(self, filename: path.Path) -> bool:
+        """Return whether the source is the local file of a path.
+
+        Parameters
+        ----------
+        filename : Path
+            The path.
+
+        Returns
+        -------
+        bool
+            Whether the source opens the file of that path by name.
+        """
+        return self.filename is not None and is_same_file(
+            self.filename, filename
+        )
+
+    def __repr__(self) -> str:
+        if self.filename is not None:
+            return f"Jpeg2000Source({str(self.filename)!r})"
+        return f"Jpeg2000Source(<{len(self.content)} bytes>)"
+
+
+class Jpeg2000Proxy(StoredProxy):
+    """A lazy array of the samples of one resolution level.
+
+    The proxy holds the source of the file, the record that the file was
+    read with, and the level. It decodes the level with Pillow each time
+    its values are needed, and keeps no file open. The samples are
+    presented as Pillow decodes them, `(rows, columns)` or `(rows,
+    columns, samples)`, with the values that the codestream holds: the
+    scaling of Pillow to 8 or 16 bits, and its offset of signed samples,
+    are undone. Indexing the proxy returns another lazy array (see
+    [`StoredProxy`][]), but Pillow decodes the whole level for any read.
+    """
+
+    # --- magic attributes ----
+
+    source: Jpeg2000Source
+    """Where the file lies: the path of a local file, or its bytes."""
+
+    record: NoRepr[Jpeg2000Raw]
+    """
+    The record that the file was read with, which gives the shape and
+    the type of the samples."
+    """
+
+    level: int = 0
+    """The resolution level, where 0 is the full resolution."""
+
+    # --- properties ----
+
+    @property
+    def shape(self) -> tx.Tuple[int, ...]:
+        """The shape of the samples, read from the record."""
+        return tuple(self.record.stored_shape(self.level))
+
+    dtype = alias("record.dtype", readonly=True)
+    """The type of the samples, read from the record."""
+
+    # --- methods ----
+
+    def read_samples(self) -> np.ndarray:
+        """Decode all the samples of the level.
+
+        Returns
+        -------
+        numpy.ndarray
+            The samples, C-ordered.
+
+        Raises
+        ------
+        ParserContentError
+            If Pillow cannot decode the level, would lose precision (a
+            colour image of more than 8 bits per component), or decodes
+            samples of another shape or type than the record says, or if
+            a reduced level of an image whose area has an offset is asked
+            for, which Pillow misplaces.
+        PIL.Image.DecompressionBombError
+            If the full-resolution image is larger than the limit of
+            Pillow, even when a coarse level is asked for.
+        """
+        values = _decode_level(self.source, self.record, self.level)
+        shape = self.shape
+        if values.shape != shape or values.dtype != self.dtype:
+            raise ParserContentError(
+                f"Pillow decoded level {self.level} of this JPEG 2000 file "
+                f"as {values.dtype} samples of shape {values.shape}, but its "
+                f"header says {self.dtype} samples of shape {shape}."
+            )
+        return values
+
+    def _read(self, index: tx.Tuple[tx.Any, ...]) -> np.ndarray:
+        return self.read_samples()[index]
+
+
+def read_jpeg2000(file: tx.Any) -> tx.Tuple[Jpeg2000Raw, Jpeg2000Source]:
+    """Read the record of a JPEG 2000 file and where it lies.
+
+    A local path is read for its header alone, and the samples are
+    decoded from it by name when they are needed. Any other path, and a
+    stream, are read into memory, and the position of a stream is
+    restored. Bytes are kept as they are.
+
+    Parameters
+    ----------
+    file : path-like or file object or bytes
+        The path of the file, a stream open in binary mode, or the bytes
+        of the file.
+
+    Returns
+    -------
+    raw : Jpeg2000Raw
+        The record.
+    source : Jpeg2000Source
+        Where the file lies.
+
+    Raises
+    ------
+    ParserExistsError
+        If the path does not exist.
+    ParserContentError
+        If the content is neither a JP2 file nor a codestream.
+    """
+    if isinstance(file, (bytes, bytearray)):
+        content = bytes(file)
+        return read_record(content), Jpeg2000Source(content=content)
+    file = path.as_path_or_stream(file)
+    if isinstance(file, path.Path):
+        if not file.exists():
+            raise ParserExistsError(f"No such file: {file}")
+        if file.is_local():
+            with file.open("rb") as f:
+                record = Jpeg2000Raw.from_fileobj(f)
+            return record, Jpeg2000Source(filename=file)
+        with file.open("rb") as f:
+            content = f.read()
+        return read_record(content), Jpeg2000Source(content=content)
+    with preserve_position(file):
+        content = file.read()
+    return read_record(content), Jpeg2000Source(content=content)
+
+
+def _decode_level(
+    source: Jpeg2000Source, record: Jpeg2000Raw, level: int
+) -> np.ndarray:
+    """Decode one resolution level with Pillow.
+
+    Raises
+    ------
+    ParserContentError
+        If Pillow cannot decode the level, or would lose precision.
+    PIL.Image.DecompressionBombError
+        If the full-resolution image is larger than the limit of Pillow.
+    """
+    if level and any(record.image_offset):
+        # Pillow places a reduced level at the full-resolution offset,
+        # outside the image, and refuses it.
+        raise ParserContentError(
+            f"Pillow cannot decode a reduced level of a JPEG 2000 image "
+            f"whose area has an offset on the reference grid "
+            f"{record.image_offset}, so only level 0 can be read."
+        )
+    width, height = record.level_shape(level)
+    with source.open() as f:
+        try:
+            im = Image.open(f, formats=["JPEG2000"])
+        except Image.DecompressionBombError:
+            raise
+        except Exception as e:
+            raise ParserContentError(
+                f"Pillow cannot read this JPEG 2000 file: {e}"
+            ) from e
+        try:
+            if level:
+                # The `reduce` of Pillow rounds the size of the level,
+                # which the decoder refuses when it is not the ceiling, so
+                # the tile is given the size that the codestream defines.
+                tile = im.tile[0]
+                args = tile[3]
+                new = (
+                    tile[0],
+                    (0, 0, width, height),
+                    tile[2],
+                    (args[0], int(level), 0) + tuple(args[3:]),
+                )
+                if hasattr(tile, "_replace"):
+                    new = type(tile)(*new)
+                im._size = (width, height)
+                im.tile = [new]
+                ImageFile.ImageFile.load(im)
+            else:
+                im.load()
+        except Exception as e:
+            raise ParserContentError(
+                f"Pillow cannot decode level {level} of this JPEG 2000 "
+                f"file: {e}"
+            ) from e
+        mode = im.mode
+        array, _ = pillow_to_array(im)
+    if mode in ("P", "PA"):
+        return array
+    return _undo_pillow_scaling(array, record)
+
+
+def _undo_pillow_scaling(array: np.ndarray, record: Jpeg2000Raw) -> np.ndarray:
+    """Return the samples that the codestream holds.
+
+    Pillow decodes a component of `b` bits into its 8-bit or 16-bit mode
+    as `(v + offset) << (bits - b)`, where `offset` is `2**(b - 1)` for a
+    signed component and 0 otherwise. This function undoes it.
+
+    Raises
+    ------
+    ParserContentError
+        If the component has more bits than Pillow decodes.
+    """
+    bits = array.dtype.itemsize * 8
+    depth = max(record.bit_depths)
+    if not np.issubdtype(array.dtype, np.unsignedinteger):
+        return array
+    if depth > bits:
+        raise ParserContentError(
+            f"This JPEG 2000 image has {depth} bits per component, which "
+            f"Pillow decodes to {bits} bits, so it cannot be read without "
+            f"losing precision."
+        )
+    shift = bits - depth
+    signed = any(record.signed)
+    if not shift and not signed:
+        return array
+    if not signed:
+        return array >> shift
+    out = (array.astype(np.int32) >> shift) - 2 ** (depth - 1)
+    return out.astype(np.int8 if depth <= 8 else np.int16)

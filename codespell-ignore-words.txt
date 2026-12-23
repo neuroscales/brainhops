@@ -2,6 +2,8 @@ balbasty
 yael
 balbastre
 Nd
+ND
+nd
 brainhops
 zensical
 numpy
@@ -20,3 +22,8 @@ pythonpath
 testpaths
 rasfield
 affines
+fro
+te
+siz
+atleast
+Unser

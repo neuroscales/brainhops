@@ -1,23 +1,24 @@
-# dependencies
-import typing_extensions as tx
-
-# datamodel
 from brainhops.datamodel import transformations as _xforms
+from brainhops.io.base._base import format_registry
+from brainhops.io.transformations.base import TransformationFormat
 
 
-class ITKTransform(_xforms.Sequence):
+@format_registry
+class ItkTransform(TransformationFormat, _xforms.MutableSequence):
+    """Family of transformations stored in ITK files.
+
+    An ITK file holds a chain of blocks, and the record of each format
+    holds every block of its file, in the order of the file. Each block is
+    read directly as a transformation, such as an
+    [`ItkAffineBase`][brainhops.io.transformations.itk.ItkAffineBase] or an
+    [`ItkDisplacementBase`][brainhops.io.transformations.itk.ItkDisplacementBase],
+    and the chain of a format holds the blocks of one top-level transform
+    of its record. A file may hold any number of blocks in any order, so
+    the chain can be edited and the class is a
+    [`MutableSequence`][brainhops.datamodel.transformations.MutableSequence].
+    The class is not registered as a format itself. It owns a registry,
+    so that its `load` chooses among its concrete subclasses, which are
+    registered.
     """
-    Base class for ITK transformations.
 
-    Concrete classes implement the `transform_group` attribute.
-    """
-
-    @property
-    def transformations(self) -> tx.Tuple[_xforms.Transformation, ...]:
-        return [t.to_transform() for t in self.transform_group]
-
-    @transformations.setter
-    def transformations(
-        self, value: tx.Tuple[_xforms.Transformation, ...]
-    ) -> None:
-        self._transformations = value
+    HINTS = ("itk", "ants")
