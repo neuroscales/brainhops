@@ -95,6 +95,7 @@ zarr = [
     # range 3.8-3.10.
     "tensorstore >= 0.1.43 ; python_version <= '3.10'",
 ]
+zarr-warpz = ["brainhops[zarr]", "zarr-warpsz[fast] >= 0.1.2"]
 # N5 datasets are read with TensorStore, whose n5 driver decodes the raw,
 # gzip, bzip2, xz and blosc compressions.
 n5 = ["tensorstore >= 0.1.45"]
@@ -111,6 +112,7 @@ io = [
     "brainhops[n5]",
     "brainhops[precomputed]",
     "brainhops[zarr]",
+    "brainhops[zarr-warpz]",
 ]
 
 # test
